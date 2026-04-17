@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import json
 import os
+import re
 import time
 from contextlib import AsyncExitStack, nullcontext
 from pathlib import Path
@@ -38,6 +39,104 @@ from nanobot.session.manager import Session, SessionManager
 from nanobot.utils.document import extract_documents
 from nanobot.utils.helpers import image_placeholder_text
 from nanobot.utils.helpers import truncate_text as truncate_text_fn
+
+
+# Per-message model-override directive parser.
+# Users can append `/model <name>` anywhere in the text; the directive is
+# stripped before the agent sees it and the named model + reasoning_effort
+# are used for this turn only.
+#
+# Aliases live in $WORKSPACE/hooks/../models.yaml (bot-editable). Schema:
+#   default: <alias-name>
+#   aliases:
+#     <name>: { id: <claude-id>, reasoning_effort: minimal|medium|high|null }
+#
+# A raw model ID still works too — if `/model <X>` doesn't match an alias,
+# X is passed straight through (reasoning_effort defaults to None).
+_MODEL_DIRECTIVE_RE = re.compile(r"(?:^|\s)/model\s+(\S+)(?:\s|$)", re.IGNORECASE)
+_EFFORT_DIRECTIVE_RE = re.compile(r"(?:^|\s)/effort\s+(\S+)(?:\s|$)", re.IGNORECASE)
+_EFFORT_ALIASES = {"off": "minimal", "none": "minimal", "on": "medium"}
+_EFFORT_VALUES = {"minimal", "low", "medium", "high"}
+
+_MODELS_YAML_PATH = Path(
+    os.environ.get("NANOBOT_WORKSPACE", "/home/nanobot/.nanobot/workspace")
+) / "models.yaml"
+
+
+def _load_models_yaml() -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Load aliases + default from models.yaml. Returns ({}, None) on any
+    error so per-message overrides still work with raw Claude IDs."""
+    if not _MODELS_YAML_PATH.exists():
+        return {}, None
+    try:
+        import yaml as _yaml
+        with _MODELS_YAML_PATH.open() as f:
+            raw = _yaml.safe_load(f) or {}
+    except Exception as e:
+        logger.warning("models.yaml parse failed: {}", e)
+        return {}, None
+    aliases = raw.get("aliases") or {}
+    default = raw.get("default")
+    return aliases, default
+
+
+def _resolve_model(name: str) -> tuple[str, str | None]:
+    """Resolve an alias or raw ID to (model_id, reasoning_effort)."""
+    aliases, _ = _load_models_yaml()
+    entry = aliases.get(name) or aliases.get(name.lower())
+    if entry:
+        return str(entry.get("id") or name), entry.get("reasoning_effort")
+    return name, None
+
+
+def _extract_model_directive(text: str) -> tuple[str, str | None, str | None]:
+    """Parse `/model <name>` out of *text*.
+
+    Returns (cleaned_text, model_id_or_None, reasoning_effort_or_None).
+    """
+    if not text:
+        return text, None, None
+    match = _MODEL_DIRECTIVE_RE.search(text)
+    if not match:
+        return text, None, None
+    raw = match.group(1).strip()
+    model, re_effort = _resolve_model(raw)
+    cleaned = (text[:match.start()] + " " + text[match.end():]).strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned, model, re_effort
+
+
+def _extract_effort_directive(text: str) -> tuple[str, str | None]:
+    """Parse `/effort <level>` out of *text*. Accepts:
+    minimal/low/medium/high (Claude levels) plus the shortcuts
+    off/none (→ minimal) and on (→ medium).
+
+    Returns (cleaned_text, effort_or_None). Unknown values are left in
+    place (not stripped) so the user sees the mistake in the agent's
+    output and can correct it.
+    """
+    if not text:
+        return text, None
+    match = _EFFORT_DIRECTIVE_RE.search(text)
+    if not match:
+        return text, None
+    raw = match.group(1).strip().lower()
+    normalized = _EFFORT_ALIASES.get(raw, raw)
+    if normalized not in _EFFORT_VALUES:
+        return text, None
+    cleaned = (text[:match.start()] + " " + text[match.end():]).strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned, normalized
+
+
+def _default_model_override() -> tuple[str | None, str | None]:
+    """Apply the `default` alias from models.yaml (if any) when no
+    per-message /model directive is present."""
+    aliases, default = _load_models_yaml()
+    if not default:
+        return None, None
+    entry = aliases.get(default) or {}
+    return entry.get("id"), entry.get("reasoning_effort")
 from nanobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE
 
 if TYPE_CHECKING:
@@ -347,6 +446,8 @@ class AgentLoop:
         chat_id: str = "direct",
         message_id: str | None = None,
         pending_queue: asyncio.Queue | None = None,
+        model_override: str | None = None,
+        reasoning_effort_override: str | None = None,
     ) -> tuple[str | None, list[str], list[dict], str, bool]:
         """Run the agent iteration loop.
 
@@ -406,7 +507,8 @@ class AgentLoop:
         result = await self.runner.run(AgentRunSpec(
             initial_messages=initial_messages,
             tools=self.tools,
-            model=self.model,
+            model=model_override or self.model,
+            reasoning_effort=reasoning_effort_override,
             max_iterations=self.max_iterations,
             max_tool_result_chars=self.max_tool_result_chars,
             hook=hook,
@@ -662,6 +764,38 @@ class AgentLoop:
             new_content, image_only = extract_documents(msg.content, msg.media)
             msg = dataclasses.replace(msg, content=new_content, media=image_only)
 
+        # Parse `/model <name>` + `/effort <level>` directives. `/model`
+        # resolves via models.yaml (alias → id + default effort). `/effort`
+        # overrides the effort for this turn, regardless of alias. If no
+        # /model is given, fall back to models.yaml `default:` alias
+        # (which supersedes config's static model).
+        text_after_model, model_override, reasoning_effort_override = _extract_model_directive(msg.content)
+        text_after_all, explicit_effort = _extract_effort_directive(text_after_model)
+        if explicit_effort is not None:
+            reasoning_effort_override = explicit_effort
+        if text_after_all != msg.content:
+            msg = dataclasses.replace(msg, content=text_after_all)
+
+        if model_override:
+            logger.info(
+                "Per-message /model directive: {} → {} (effort={}, {}:{})",
+                self.model, model_override, reasoning_effort_override,
+                msg.channel, msg.sender_id,
+            )
+        else:
+            default_model, default_effort = _default_model_override()
+            if default_model and default_model != self.model:
+                model_override = default_model
+                if reasoning_effort_override is None:
+                    reasoning_effort_override = default_effort
+            elif reasoning_effort_override is None and default_effort is not None:
+                reasoning_effort_override = default_effort
+        if explicit_effort is not None:
+            logger.info(
+                "Per-message /effort directive: effort={} ({}:{})",
+                explicit_effort, msg.channel, msg.sender_id,
+            )
+
         preview = msg.content[:80] + "..." if len(msg.content) > 80 else msg.content
         logger.info("Processing message from {}:{}: {}", msg.channel, msg.sender_id, preview)
 
@@ -734,6 +868,8 @@ class AgentLoop:
             chat_id=msg.chat_id,
             message_id=msg.metadata.get("message_id"),
             pending_queue=pending_queue,
+            model_override=model_override,
+            reasoning_effort_override=reasoning_effort_override,
         )
 
         if final_content is None or not final_content.strip():

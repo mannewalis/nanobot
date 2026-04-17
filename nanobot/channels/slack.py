@@ -1,9 +1,14 @@
-"""Slack channel implementation using Socket Mode."""
+"""Slack channel implementation — Socket Mode or HTTP Events API."""
 
 import asyncio
+import hashlib
+import hmac
+import json
 import re
+import time
 from typing import Any
 
+from aiohttp import web
 from loguru import logger
 from pydantic import Field
 from slack_sdk.socket_mode.request import SocketModeRequest
@@ -16,6 +21,11 @@ from nanobot.bus.events import OutboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.channels.base import BaseChannel
 from nanobot.config.schema import Base
+from nanobot.hooks import InboundEvent, Trace
+from nanobot.hooks.plugin import load_all as _load_plugins, run_pipeline
+
+# Slack rejects signed requests older than 5 minutes (replay-attack mitigation).
+_SLACK_SIG_MAX_AGE_SEC = 60 * 5
 
 
 class SlackDMConfig(Base):
@@ -30,8 +40,11 @@ class SlackConfig(Base):
     """Slack channel configuration."""
 
     enabled: bool = False
-    mode: str = "socket"
+    mode: str = "socket"  # "socket" or "http"
     webhook_path: str = "/slack/events"
+    http_host: str = "0.0.0.0"
+    http_port: int = 3000
+    signing_secret: str = ""  # required for mode="http" — verifies Slack request signatures
     bot_token: str = ""
     app_token: str = ""
     user_token_read_only: bool = True
@@ -66,27 +79,43 @@ class SlackChannel(BaseChannel):
         self._socket_client: SocketModeClient | None = None
         self._bot_user_id: str | None = None
         self._target_cache: dict[str, str] = {}
+        self._http_runner: web.AppRunner | None = None
+        self._http_site: web.TCPSite | None = None
+        self._seen_event_ids: dict[str, float] = {}
+        # Plugin async-update registry: update_token -> (chat_id, ts, expires_at)
+        self._pending_updates: dict[str, tuple[str, str, float]] = {}
+        self._pending_update_ttl_s: float = 3600.0  # 1 hour
 
     async def start(self) -> None:
-        """Start the Slack Socket Mode client."""
-        if not self.config.bot_token or not self.config.app_token:
-            logger.error("Slack bot/app token not configured")
+        """Start the Slack client — Socket Mode or HTTP Events API."""
+        if not self.config.bot_token:
+            logger.error("Slack bot token not configured")
             return
-        if self.config.mode != "socket":
+
+        mode = (self.config.mode or "socket").lower()
+
+        if mode == "socket":
+            if not self.config.app_token:
+                logger.error("Slack app_token required for socket mode")
+                return
+        elif mode == "http":
+            if not self.config.signing_secret:
+                logger.error("Slack signing_secret required for http mode")
+                return
+        else:
             logger.error("Unsupported Slack mode: {}", self.config.mode)
             return
 
         self._running = True
-
         self._web_client = AsyncWebClient(token=self.config.bot_token)
-        self._socket_client = SocketModeClient(
-            app_token=self.config.app_token,
-            web_client=self._web_client,
-        )
 
-        self._socket_client.socket_mode_request_listeners.append(self._on_socket_request)
+        # Load plugin chain from workspace/hooks/plugins.yaml
+        try:
+            _load_plugins()
+        except Exception as e:
+            logger.warning("Failed to load plugins: {}", e)
 
-        # Resolve bot user ID for mention handling
+        # Resolve bot user ID for mention handling (both modes need this)
         try:
             auth = await self._web_client.auth_test()
             self._bot_user_id = auth.get("user_id")
@@ -94,8 +123,43 @@ class SlackChannel(BaseChannel):
         except Exception as e:
             logger.warning("Slack auth_test failed: {}", e)
 
+        if mode == "socket":
+            await self._start_socket_mode()
+        else:
+            await self._start_http_mode()
+
+    async def _start_socket_mode(self) -> None:
+        self._socket_client = SocketModeClient(
+            app_token=self.config.app_token,
+            web_client=self._web_client,
+        )
+        self._socket_client.socket_mode_request_listeners.append(self._on_socket_request)
+
         logger.info("Starting Slack Socket Mode client...")
         await self._socket_client.connect()
+
+        while self._running:
+            await asyncio.sleep(1)
+
+    async def _start_http_mode(self) -> None:
+        app = web.Application()
+        app.router.add_post(self.config.webhook_path, self._handle_http_request)
+        app.router.add_post("/update", self._handle_update_callback)
+
+        self._http_runner = web.AppRunner(app)
+        await self._http_runner.setup()
+        self._http_site = web.TCPSite(
+            self._http_runner,
+            host=self.config.http_host,
+            port=self.config.http_port,
+        )
+        await self._http_site.start()
+        logger.info(
+            "Slack HTTP Events API listening on {}:{}{}",
+            self.config.http_host,
+            self.config.http_port,
+            self.config.webhook_path,
+        )
 
         while self._running:
             await asyncio.sleep(1)
@@ -109,11 +173,31 @@ class SlackChannel(BaseChannel):
             except Exception as e:
                 logger.warning("Slack socket close failed: {}", e)
             self._socket_client = None
+        if self._http_site:
+            try:
+                await self._http_site.stop()
+            except Exception as e:
+                logger.warning("Slack HTTP site stop failed: {}", e)
+            self._http_site = None
+        if self._http_runner:
+            try:
+                await self._http_runner.cleanup()
+            except Exception as e:
+                logger.warning("Slack HTTP runner cleanup failed: {}", e)
+            self._http_runner = None
 
     async def send(self, msg: OutboundMessage) -> None:
         """Send a message through Slack."""
         if not self._web_client:
             logger.warning("Slack client not running")
+            return
+        # Drop sentinel no-reply responses. The bot's memory sometimes instructs
+        # it to emit `NO_REPLY` / `HEARTBEAT_OK` as a "silent" signal; nanobot
+        # has no runtime convention for these, so without this filter they'd
+        # post literally to Slack.
+        content_stripped = (msg.content or "").strip()
+        if content_stripped.upper() in ("NO_REPLY", "HEARTBEAT_OK") and not (msg.media or []):
+            logger.debug("Slack send: dropping sentinel content {!r}", content_stripped)
             return
         try:
             target_chat_id = await self._resolve_target_chat_id(msg.chat_id)
@@ -281,85 +365,354 @@ class SlackChannel(BaseChannel):
             SocketModeResponse(envelope_id=req.envelope_id)
         )
 
-        payload = req.payload or {}
+        await self._dispatch_event_callback(req.payload or {}, self._begin_trace(req.payload or {}))
+
+    async def _handle_http_request(self, request: web.Request) -> web.Response:
+        """Handle incoming Slack HTTP Events API requests."""
+        raw_body = await request.read()
+
+        if not self._verify_slack_signature(request, raw_body):
+            logger.warning("Slack HTTP request signature verification failed")
+            return web.Response(status=401, text="invalid signature")
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as e:
+            logger.warning("Slack HTTP request body parse failed: {}", e)
+            return web.Response(status=400, text="bad json")
+
+        payload_type = payload.get("type")
+
+        # Slack URL verification handshake
+        if payload_type == "url_verification":
+            return web.json_response({"challenge": payload.get("challenge", "")})
+
+        if payload_type == "event_callback":
+            # Dedupe: Slack retries on timeout; event_id is stable across retries.
+            event_id = payload.get("event_id")
+            if event_id and self._is_duplicate_event(event_id):
+                return web.Response(status=200, text="ok")
+
+            # Build a Trace and a channel-agnostic event for the hook pipeline.
+            trace = self._begin_trace(payload)
+
+            # Ack immediately (Slack requires <3s); process in background.
+            asyncio.create_task(self._dispatch_event_callback(payload, trace))
+            return web.Response(status=200, text="ok")
+
+        return web.Response(status=200, text="ok")
+
+    def _verify_slack_signature(self, request: web.Request, body: bytes) -> bool:
+        """Verify X-Slack-Signature per Slack's signed-request spec."""
+        timestamp = request.headers.get("X-Slack-Request-Timestamp", "")
+        signature = request.headers.get("X-Slack-Signature", "")
+        if not timestamp or not signature:
+            return False
+        try:
+            ts_int = int(timestamp)
+        except ValueError:
+            return False
+        if abs(time.time() - ts_int) > _SLACK_SIG_MAX_AGE_SEC:
+            return False
+
+        basestring = b"v0:" + timestamp.encode("utf-8") + b":" + body
+        mac = hmac.new(
+            self.config.signing_secret.encode("utf-8"),
+            basestring,
+            hashlib.sha256,
+        ).hexdigest()
+        expected = f"v0={mac}"
+        return hmac.compare_digest(expected, signature)
+
+    def _begin_trace(self, payload: dict[str, Any]) -> Trace:
+        """Construct a Trace from a raw Slack event_callback payload."""
         event = payload.get("event") or {}
-        event_type = event.get("type")
-
-        # Handle app mentions or plain messages
-        if event_type not in ("message", "app_mention"):
-            return
-
-        sender_id = event.get("user")
-        chat_id = event.get("channel")
-
-        # Ignore bot/system messages (any subtype = not a normal user message)
-        if event.get("subtype"):
-            return
-        if self._bot_user_id and sender_id == self._bot_user_id:
-            return
-
-        # Avoid double-processing: Slack sends both `message` and `app_mention`
-        # for mentions in channels. Prefer `app_mention`.
-        text = event.get("text") or ""
-        if event_type == "message" and self._bot_user_id and f"<@{self._bot_user_id}>" in text:
-            return
-
-        # Debug: log basic event shape
-        logger.debug(
-            "Slack event: type={} subtype={} user={} channel={} channel_type={} text={}",
-            event_type,
-            event.get("subtype"),
-            sender_id,
-            chat_id,
-            event.get("channel_type"),
-            text[:80],
+        return Trace(
+            event_id=payload.get("event_id", ""),
+            channel="slack",
+            chat_id=event.get("channel", ""),
+            user_id=event.get("user", ""),
+            channel_type=event.get("channel_type", ""),
+            text_len=len(event.get("text") or ""),
         )
-        if not sender_id or not chat_id:
-            return
 
-        channel_type = event.get("channel_type") or ""
+    def _make_inbound_event(self, payload: dict[str, Any]) -> InboundEvent:
+        """Lower a Slack event_callback payload to a channel-agnostic InboundEvent."""
+        event = payload.get("event") or {}
+        return InboundEvent(
+            event_id=payload.get("event_id", ""),
+            channel="slack",
+            chat_id=event.get("channel", ""),
+            user_id=event.get("user", ""),
+            text=event.get("text") or "",
+            channel_type=event.get("channel_type", ""),
+            ts=event.get("ts", ""),
+            event_type=event.get("type", ""),
+            subtype=event.get("subtype"),
+            thread_ts=event.get("thread_ts"),
+            files=event.get("files") or [],
+            raw=payload,
+        )
 
-        if not self._is_allowed(sender_id, chat_id, channel_type):
-            return
+    def _gc_pending_updates(self) -> None:
+        """Drop expired entries from the pending-update registry."""
+        now = time.time()
+        expired = [t for t, (_, _, exp) in self._pending_updates.items() if exp <= now]
+        for t in expired:
+            self._pending_updates.pop(t, None)
 
-        if channel_type != "im" and not self._should_respond_in_channel(event_type, text, chat_id):
-            return
+    def _register_pending_update(self, token: str, chat_id: str, ts: str) -> None:
+        self._gc_pending_updates()
+        self._pending_updates[token] = (
+            chat_id,
+            ts,
+            time.time() + self._pending_update_ttl_s,
+        )
 
-        text = self._strip_bot_mention(text)
-
-        thread_ts = event.get("thread_ts")
-        if self.config.reply_in_thread and not thread_ts:
-            thread_ts = event.get("ts")
-        # Add :eyes: reaction to the triggering message (best-effort)
+    async def _handle_update_callback(self, request: web.Request) -> web.Response:
+        """Plugin callback endpoint: POST /update with
+        {token, text, blocks?}. Looks up the token → (chat_id, ts) and
+        edits the message in place."""
         try:
-            if self._web_client and event.get("ts"):
-                await self._web_client.reactions_add(
-                    channel=chat_id,
-                    name=self.config.react_emoji,
-                    timestamp=event.get("ts"),
-                )
-        except Exception as e:
-            logger.debug("Slack reactions_add failed: {}", e)
-
-        # Thread-scoped session key for channel/group messages
-        session_key = f"slack:{chat_id}:{thread_ts}" if thread_ts and channel_type != "im" else None
-
-        try:
-            await self._handle_message(
-                sender_id=sender_id,
-                chat_id=chat_id,
-                content=text,
-                metadata={
-                    "slack": {
-                        "event": event,
-                        "thread_ts": thread_ts,
-                        "channel_type": channel_type,
-                    },
-                },
-                session_key=session_key,
-            )
+            body = await request.json()
         except Exception:
-            logger.exception("Error handling Slack message from {}", sender_id)
+            return web.Response(status=400, text="bad json")
+        token = str(body.get("token") or "")
+        text = str(body.get("text") or "")
+        blocks = body.get("blocks")
+        if blocks is not None and not isinstance(blocks, list):
+            blocks = None
+        if not token:
+            return web.Response(status=400, text="missing token")
+        self._gc_pending_updates()
+        entry = self._pending_updates.get(token)
+        if not entry:
+            return web.Response(status=404, text="unknown token")
+        chat_id, ts, _ = entry
+        extra = {"blocks": blocks} if blocks else {}
+        try:
+            await self._web_client.chat_update(
+                channel=chat_id, ts=ts, text=text or ":grey_question:", **extra
+            )
+        except Exception as e:
+            logger.warning("update callback chat_update failed: {}", e)
+            return web.Response(status=500, text=f"chat_update failed: {e}")
+        # Keep token alive; plugins may post multiple progress updates.
+        return web.Response(status=200, text="ok")
+
+    async def _update_or_post(
+        self,
+        chat_id: str,
+        ts: str | None,
+        text: str,
+        thread_ts: str | None,
+        blocks: list[dict] | None = None,
+    ) -> None:
+        """Edit an existing bot message in place, or post fresh if we don't
+        have a ts (placeholder send failed). Either way, end state matches.
+        `text` is always sent (used as Slack notification/accessibility
+        fallback); `blocks`, when present, render the visible body."""
+        extra = {"blocks": blocks} if blocks else {}
+        if ts:
+            try:
+                await self._web_client.chat_update(
+                    channel=chat_id, ts=ts, text=text, **extra
+                )
+                return
+            except Exception as e:
+                logger.warning("chat_update failed, falling back to postMessage: {}", e)
+        try:
+            await self._web_client.chat_postMessage(
+                channel=chat_id, text=text, thread_ts=thread_ts, **extra
+            )
+        except Exception as e:
+            logger.warning("chat_postMessage (fallback) failed: {}", e)
+
+    async def _react_add(self, chat_id: str, ts: str, name: str) -> None:
+        """Add a reaction emoji (best-effort, errors swallowed)."""
+        if not self._web_client or not ts or not name:
+            return
+        try:
+            await self._web_client.reactions_add(channel=chat_id, name=name, timestamp=ts)
+        except Exception as e:
+            logger.debug("reactions_add {} failed: {}", name, e)
+
+    async def _react_remove(self, chat_id: str, ts: str, name: str) -> None:
+        """Remove a reaction emoji (best-effort, errors swallowed)."""
+        if not self._web_client or not ts or not name:
+            return
+        try:
+            await self._web_client.reactions_remove(channel=chat_id, name=name, timestamp=ts)
+        except Exception as e:
+            logger.debug("reactions_remove {} failed: {}", name, e)
+
+    def _plugin_ctx(self, event: InboundEvent) -> dict[str, Any]:
+        """Runtime + policy context passed to the plugin pipeline on each event.
+
+        Enrichment happens here (intake-baked): derived fields like
+        `mention_type` are computed once by the adapter rather than by a
+        separate pipeline phase. Plugins read them off ctx.
+        """
+        if event.channel_type == "im":
+            mention_type = "dm"
+        elif "<@" in event.text:
+            mention_type = "at_mention"
+        else:
+            mention_type = "plain"
+        return {
+            "bot_user_id": self._bot_user_id or "",
+            "group_policy": self.config.group_policy,
+            "group_allow_from": list(self.config.group_allow_from or []),
+            "dm_enabled": bool(self.config.dm.enabled),
+            "dm_policy": self.config.dm.policy,
+            "dm_allow_from": list(self.config.dm.allow_from or []),
+            "mention_type": mention_type,
+            "tags": {},
+        }
+
+    def _is_duplicate_event(self, event_id: str) -> bool:
+        """Track seen event_ids to drop Slack retries. Evicts entries older than 10 min."""
+        now = time.time()
+        # Opportunistic cleanup
+        if len(self._seen_event_ids) > 1024:
+            cutoff = now - 600
+            self._seen_event_ids = {
+                eid: t for eid, t in self._seen_event_ids.items() if t >= cutoff
+            }
+        if event_id in self._seen_event_ids:
+            return True
+        self._seen_event_ids[event_id] = now
+        return False
+
+    async def _dispatch_event_callback(
+        self,
+        payload: dict[str, Any],
+        trace: Trace | None = None,
+    ) -> None:
+        """Shared event-dispatch pipeline for both Socket Mode and HTTP.
+
+        All routing happens in the plugin pipeline. Plugins in
+        `workspace/hooks/plugins/` (ordered by `plugins.yaml`) inspect
+        the event and return one of:
+          action: drop    — silently ignore
+          action: respond — post plugin-provided text/blocks
+          action: agent   — hand off to the adapter's agent/LLM path
+        First plugin to claim wins. The agent catch-all is last.
+        """
+        event = payload.get("event") or {}
+        if trace is not None:
+            trace.attach(event_type=event.get("type"), subtype=event.get("subtype"))
+
+        inbound = self._make_inbound_event(payload)
+        ctx = self._plugin_ctx(inbound)
+        event_ts = event.get("ts") or ""
+        thread_ts = event.get("thread_ts")
+
+        update_endpoint = f"http://localhost:{self.config.http_port}/update"
+        claim = await run_pipeline(inbound, ctx, update_endpoint=update_endpoint)
+
+        if not claim.claim:
+            # Agent plugin is registered as catch-all; reaching here means
+            # it wasn't configured or errored out. Log and drop silently.
+            logger.warning("plugin pipeline returned no claim for event {}", inbound.event_id)
+            if trace is not None:
+                trace.finalize("deny:no_claim")
+            return
+
+        if claim.action == "drop":
+            if trace is not None:
+                trace.attach(plugin=claim.plugin, plugin_elapsed_ms=claim.elapsed_ms)
+                trace.finalize(f"plugin:{claim.plugin}:drop")
+            return
+
+        if claim.action == "respond":
+            # :eyes: signals "we're working on it" while the plugin result posts.
+            await self._react_add(inbound.chat_id, event_ts, self.config.react_emoji)
+            extra = {"blocks": claim.blocks} if claim.blocks else {}
+            posted_ts: str | None = None
+            try:
+                resp = await self._web_client.chat_postMessage(
+                    channel=inbound.chat_id,
+                    text=claim.text,
+                    thread_ts=thread_ts,
+                    **extra,
+                )
+                posted_ts = resp.get("ts")
+            except Exception as e:
+                logger.warning(
+                    "plugin {} chat_postMessage failed: {}", claim.plugin, e
+                )
+            if claim.expects_update and claim.update_token and posted_ts:
+                self._register_pending_update(
+                    claim.update_token, inbound.chat_id, posted_ts,
+                )
+            await self._react_remove(inbound.chat_id, event_ts, self.config.react_emoji)
+            if self.config.done_emoji and not claim.expects_update:
+                await self._react_add(inbound.chat_id, event_ts, self.config.done_emoji)
+            if trace is not None:
+                trace.attach(plugin=claim.plugin, plugin_elapsed_ms=claim.elapsed_ms)
+                trace.finalize(f"plugin:{claim.plugin}:respond")
+            return
+
+        if claim.action == "agent":
+            await self._react_add(inbound.chat_id, event_ts, self.config.react_emoji)
+            if trace is not None:
+                trace.attach(plugin=claim.plugin, plugin_elapsed_ms=claim.elapsed_ms)
+                trace.finalize(f"plugin:{claim.plugin}:agent")
+            text = self._strip_bot_mention(inbound.text)
+            # Surface file attachments to the LLM so it knows they exist and
+            # can feed the URLs to whatever skill handles them (image-vision,
+            # etc). Without this, the LLM sees only the text and assumes
+            # nothing was attached.
+            if inbound.files:
+                lines = []
+                for f in inbound.files:
+                    url = f.get("url_private") or f.get("url_private_download") or ""
+                    if not url:
+                        continue
+                    mt = f.get("mimetype") or "unknown"
+                    name = f.get("name") or ""
+                    lines.append(f"- [{mt}] {name}: {url}")
+                if lines:
+                    text = (
+                        f"{text.strip()}\n\n"
+                        "[Attachments — fetch via curl with "
+                        "`Authorization: Bearer $SLACK_BOT_TOKEN`]\n"
+                        + "\n".join(lines)
+                    ).strip()
+            agent_thread_ts = thread_ts
+            if self.config.reply_in_thread and not agent_thread_ts:
+                agent_thread_ts = event.get("ts")
+            session_key = (
+                f"slack:{inbound.chat_id}:{agent_thread_ts}"
+                if agent_thread_ts and inbound.channel_type != "im"
+                else None
+            )
+            try:
+                await self._handle_message(
+                    sender_id=inbound.user_id,
+                    chat_id=inbound.chat_id,
+                    content=text,
+                    metadata={
+                        "slack": {
+                            "event": event,
+                            "thread_ts": agent_thread_ts,
+                            "channel_type": inbound.channel_type,
+                        },
+                    },
+                    session_key=session_key,
+                )
+            except Exception:
+                logger.exception("Error handling Slack message from {}", inbound.user_id)
+            return
+
+        logger.warning(
+            "plugin {} returned unsupported action '{}', dropping",
+            claim.plugin, claim.action,
+        )
+        if trace is not None:
+            trace.attach(plugin=claim.plugin, plugin_elapsed_ms=claim.elapsed_ms)
+            trace.finalize(f"plugin:{claim.plugin}:unknown_action")
 
     async def _update_react_emoji(self, chat_id: str, ts: str | None) -> None:
         """Remove the in-progress reaction and optionally add a done reaction."""
