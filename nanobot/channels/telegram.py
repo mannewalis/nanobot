@@ -22,6 +22,8 @@ from nanobot.channels.base import BaseChannel
 from nanobot.command.builtin import build_help_text
 from nanobot.config.paths import get_media_dir
 from nanobot.config.schema import Base
+from nanobot.hooks import InboundEvent
+from nanobot.hooks.plugin import load_all as _load_plugins, run_pipeline
 from nanobot.security.network import validate_url_target
 from nanobot.utils.helpers import split_message
 
@@ -336,6 +338,15 @@ class TelegramChannel(BaseChannel):
         self._bot_user_id = getattr(bot_info, "id", None)
         self._bot_username = getattr(bot_info, "username", None)
         logger.info("Telegram bot @{} connected", bot_info.username)
+
+        # Load plugin chain from $WORKSPACE/hooks/plugins.yaml. Plugins
+        # intercept inbound events before the agent — drop / respond /
+        # agent. Empty / missing plugins.yaml = no plugins; events go
+        # straight to the agent (existing behavior).
+        try:
+            _load_plugins()
+        except Exception as e:
+            logger.warning("Failed to load plugins: {}", e)
 
         try:
             await self._app.bot.set_my_commands(self.BOT_COMMANDS)
@@ -863,6 +874,84 @@ class TelegramChannel(BaseChannel):
             session_key=self._derive_topic_session_key(message),
         )
 
+    async def _run_plugin_pipeline(
+        self,
+        *,
+        message,
+        sender_id: str,
+        chat_id: str,
+        content: str,
+        media_paths: list[str],
+    ) -> str:
+        """Dispatch through the plugin pipeline.
+
+        Returns:
+            "handled" — a plugin claimed (drop or respond); caller stops.
+            "pass"    — no claim or action=agent; caller continues to agent.
+        """
+        bot_user = f"@{self._bot_username}" if self._bot_username else ""
+        is_dm = getattr(getattr(message, "chat", None), "type", None) == "private"
+
+        files = [{"local_path": str(p)} for p in (media_paths or [])]
+        ts = ""
+        if getattr(message, "date", None) is not None:
+            try:
+                ts = str(int(message.date.timestamp()))
+            except Exception:
+                ts = ""
+        inbound = InboundEvent(
+            event_id=str(message.message_id),
+            channel="telegram",
+            chat_id=chat_id,
+            user_id=sender_id,
+            text=content or "",
+            channel_type="im" if is_dm else "channel",
+            ts=ts,
+            event_type="message",
+            thread_ts=getattr(message, "message_thread_id", None),
+            files=files,
+            raw={},
+        )
+        if is_dm:
+            mention_type = "dm"
+        elif bot_user and bot_user.lower() in (content or "").lower():
+            mention_type = "at_mention"
+        else:
+            mention_type = "plain"
+        ctx = {
+            "bot_user_id": str(self._bot_user_id or ""),
+            "bot_username": self._bot_username or "",
+            "channel_type": inbound.channel_type,
+            "mention_type": mention_type,
+            "tags": {},
+        }
+        try:
+            claim = await run_pipeline(inbound, ctx)
+        except Exception as e:
+            logger.warning("plugin pipeline error on event {}: {}", inbound.event_id, e)
+            return "pass"
+
+        if not claim.claim:
+            return "pass"
+        if claim.action == "drop":
+            logger.debug("plugin {} dropped event {}", claim.plugin, inbound.event_id)
+            return "handled"
+        if claim.action == "respond":
+            try:
+                await self._app.bot.send_message(
+                    chat_id=int(chat_id), text=claim.text or "",
+                )
+            except Exception as e:
+                logger.warning("plugin {} send failed: {}", claim.plugin, e)
+            return "handled"
+        if claim.action == "agent":
+            return "pass"
+        logger.warning(
+            "plugin {} unknown action '{}', falling through to agent",
+            claim.plugin, claim.action,
+        )
+        return "pass"
+
     async def _on_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming messages (text, photos, voice, documents)."""
         if not update.message or not update.effective_user:
@@ -942,6 +1031,21 @@ class TelegramChannel(BaseChannel):
             buf["media"].extend(media_paths)
             if key not in self._media_group_tasks:
                 self._media_group_tasks[key] = asyncio.create_task(self._flush_media_group(key))
+            return
+
+        # Run the plugin pipeline. First plugin to claim wins:
+        #   action=drop   → silently ignore, no typing/reaction
+        #   action=respond → send the plugin's text back, return
+        #   action=agent  → fall through to the existing agent path
+        # No plugins.yaml or no claim → fall through to agent (legacy).
+        plugin_result = await self._run_plugin_pipeline(
+            message=message,
+            sender_id=sender_id,
+            chat_id=str_chat_id,
+            content=content,
+            media_paths=media_paths,
+        )
+        if plugin_result == "handled":
             return
 
         # Start typing indicator before processing
