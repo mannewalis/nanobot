@@ -1,7 +1,16 @@
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
+# LOCAL-ONLY (do not commit upstream): trust the host's mitmproxy CA so
+# apt/curl/npm work when the host transparently intercepts TLS during
+# the build. If you don't run mitmproxy, drop these three lines.
+COPY mitmproxy-ca.pem /usr/local/share/ca-certificates/mitmproxy.crt
+ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+
 # Install Node.js 20 for the WhatsApp bridge
-RUN apt-get update && \
+RUN update-ca-certificates && \
+    apt-get update && \
     apt-get install -y --no-install-recommends curl ca-certificates gnupg git bubblewrap openssh-client && \
     mkdir -p /etc/apt/keyrings && \
     curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg && \
